@@ -1,4 +1,3 @@
-// File: vario_screen_UART_waveshare_LGFX.ino
 // Adapted for LovyanGFX (LGFX) on ESP32-C6
 // Version: 1.07
 
