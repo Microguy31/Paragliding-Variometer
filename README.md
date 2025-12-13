@@ -9,13 +9,21 @@ The system consists of two main components communicating via UART:
 
 ## 🌟 System Features
 
-### Vario Core (Transmitter)
+### Vario Core (ESP32-C3 SuperMini)
+<p align="center">
+  <img src="Pictures/esp32-c3_supermini.webp" width="200">
+</p>
+
 * **High-Rate Sensing:** MS5611 barometric sensor reading at 50 Hz.
 * **Acoustic Vario:** Pulsed piezo buzzer control based on filtered climb rate.
-* **BLE Output:** Transmits flight data in **LK8EX1 protocol** (compatible with XCTrack, XCSoar, etc.).
+* **BLE Output:** Transmits flight data in **LK8EX1 protocol** (compatible with XCTrack,TheFlightVario, etc.).
 * **UART Output:** Real-time data transmission (pressure, climb rate) to the Display Unit via JSON.
 
-### Display Unit (Receiver)
+### Display Unit (ESP32-C6 Waveshare with 1.47" screen)
+<p align="center">
+  <img src="Pictures/esp32-c6_1.47.webp" width="200">
+</p>
+
 * **Flicker-Free UI:** Uses LovyanGFX with custom `optimizedDigitDraw` for selective, high-speed digit updates.
 * **Vario and Altitude:** Large, easy-to-read display of Climb Rate (m/s) and Altitude Difference (m).
 * **Graphical Vario:** Real-time vertical bar graph with color gradient (red/yellow/green). 
