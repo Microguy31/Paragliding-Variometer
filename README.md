@@ -105,3 +105,36 @@ The Vario Core sends data every 20ms (50Hz) in the following structure:
 | **Color Change Correction** | A mechanism forces a redraw of *all* Vario digits if its color changes (e.g., from neutral to ascending), ensuring the black background is correctly rewritten and preventing visual artifacts. |
 | **Display Smoothing** | Additional smoothing (with different factors, `SMOOTHING_FACTOR_VARIO=0.2` and `SMOOTHING_FACTOR_ALT=0.05`) is applied to the final display values (`displayClimbRate`, `displayAltitudeDifference`) for better visual readability, distinct from the filtering done in the Core unit. |
 | **Flight Detection** | Flight status (Takeoff/Landing) is determined by analyzing the **variance** (for stability) and the **mean** (for stillness) of the climb rate over a historical window (`VSPEECH_HISTORY_SIZE=250`), allowing for precise automatic transitions. |
+```mermaid
+graph LR
+    %% Le graph va de Gauche (L) à Droite (R) pour suivre le flux des données
+
+    subgraph VARIO ["MODULE_VARIO<br/>(ESP32-C3 Super mini)"]
+        direction TB
+        HW291["HW-291 / MS5611<br/>Baro sensor"] -- "I2C (SDA/SCL)" --> ESP1["ESP Vario (Code 1)"]
+        ESP1 -- "GPIO 4 (PWM)" --> R1K["Res 1k + 2N2222<br/>+ Buzzer"]
+    end
+
+    subgraph ECRAN_BOX["MODULE_AFFICHAGE (ESP32-C6 Waveshare)"]
+        direction TB
+        %% Le nouveau noeud demandé
+        RX_PORT["RX20 (JSON)"]
+        
+        RX_PORT --> ESP2["ESP Ecran (Code 2)"]
+        ESP2["ESP Screen (code 2)"] -- "Ecran LGFX" --> AFFICHAGE["Affichage Vario<br/>et Alt"]
+    end
+
+    subgraph ANDROID ["ANDROID"]
+        %% Correction des guillemets imbriqués ici avec des simples quotes ' '
+        SOFT["Android :<br/>'XCTrack / TheFlightVario'"]
+    end
+
+    %% Connexions entre les modules
+    ESP1 -- "TX 21<br/>(JSON Data)" --> RX_PORT
+    ESP1 -. "BLE (LK8EX1)" .-> SOFT
+
+    %% Styles
+    style ESP1 fill:#f0f,stroke:#333,color:#fff
+    style ESP2 fill:#cfc,stroke:#333
+    style RX_PORT fill:#ff9,stroke:#333,stroke-dasharray: 5 5
+```
