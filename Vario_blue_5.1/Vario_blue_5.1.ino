@@ -1,0 +1,517 @@
+#include <Wire.h>
+#include <MS5611.h>
+#include "driver/ledc.h" // Library for PWM control via LEDC (ESP32 hardware peripheral)
+#include <HardwareSerial.h>
+
+// --- BLE ADDITIONS ---
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+#include <string>
+#include <cmath>
+
+// --- BLE Constants for XCTrack (LK8EX1) ---
+#define SERVICE_UUID "0000ffe0-0000-1000-8000-00805f9b34fb"
+#define CHARACTERISTIC_UUID "0000ffe1-0000-1000-8000-00805f9b34fb"
+const char* FIRMWARE_VERSION = "VarioSim 5.0 (Baro+BLE)";
+
+// --- BLE Variables ---
+BLEServer* pServer = NULL;
+BLECharacteristic* pCharacteristic = NULL;
+bool deviceConnected = false;
+
+// Variables for Simulated Vario Test Mode
+float currentVarioSimu = 0.0;
+float targetVario = 2.0;
+bool isWaiting = false;
+unsigned long waitStartMillis = 0;
+int cycleStep = 0;
+const float SIMU_STEP = 0.05;
+const float ALT_CALIB_SIMU = 1000.0;
+unsigned long prevBLEMillis = 0;
+const unsigned long intervalBLE = 100; // BLE sending rate: 10 Hz
+
+// --- EXISTING CODE DECLARATIONS ---
+
+// Function prototypes
+void playStartupMelody();
+
+// Pin Definitions
+#define BUZZER_PIN 4
+#define BUTTON_PLUS 6  // Button to increase volume
+#define BUTTON_MINUS 7 // Button to decrease volume
+
+// Initialize MS5611 Sensor
+MS5611 MS5611(0x77);
+
+// Initialize Serial Port
+HardwareSerial SerialPort(0); // UART0 default
+
+// Altitude and Time Storage
+float altitude = 0.0; // Real altitude from MS5611
+float prevAltitude = 0.0;
+float maxAltitude = 0.0;
+float climbRate = 0.0;
+float filteredClimbRate = 0.0; // Exponentially filtered climb rate
+
+// DYNAMIC SMOOTHING COEFFICIENTS
+const float ALPHA_SMOOTH = 0.005;
+const float ALPHA_QUICK_DECAY = 0.8;
+const float NEUTRAL_DECAY_THRESHOLD = 0.1;
+
+// Zero Clamping Threshold (Digital Dead Zone)
+const float ZERO_CLAMP_THRESHOLD = 0.05; // 0.05 m/s
+
+float seaLevelPressure = 1013.0; // Default setting (hPa)
+unsigned long prevMillis = 0;
+const unsigned long interval = 20; // Measurement interval (ms)
+unsigned long prevRSMillis= 0;
+const unsigned long intervalSend = 20; // Serial Send interval (20ms, 50Hz)
+float pressure = 0;
+
+// Variometer Thresholds (m/s)
+const float climbThreshold = 0.2; // Threshold for climb (start beeping)
+const float sinkThreshold = -0.5; // Threshold for sink
+
+// Pulsed Buzzer Control Variables
+unsigned long dernierTemps = 0;
+const int bipDuration = 50;
+const int sinkBipDuration = 150;
+const int sinkBipInterval = 2000;
+unsigned long bipInterval = 0;
+bool buzzerState = false;
+
+// VOLUME SETTINGS
+int volume = 16;
+int volumeArray[8]={2,4,8,16,32,64,128,255};
+int volSel = 3;
+
+// 🎵 MARIO MELODY DEFINITIONS
+#define NOTE_C6 1047
+#define NOTE_E6 1319
+#define NOTE_G6 1568
+#define NOTE_G5 784
+#define NOTE_SHORT 200
+#define NOTE_MED 400
+const int MELODY_VOLUME = 16;
+const unsigned long STARTUP_DURATION = 4000;
+const unsigned long JSON_SEND_INTERVAL = 20;
+
+// Mode Management: 0=REAL BARO, 1=SIMULATED VARIO TEST
+int mode = 0;
+
+
+// ***************************************************************
+// BLE FUNCTIONS
+// ***************************************************************
+
+class MyServerCallbacks : public BLEServerCallbacks {
+    void onConnect(BLEServer* pServer) {
+        deviceConnected = true;
+        // Mute buzzer immediately when an app connects
+        analogWrite(BUZZER_PIN, 0);
+        Serial.println("BLE Client connected. Buzzer muted.");
+    }
+
+    void onDisconnect(BLEServer* pServer) {
+        deviceConnected = false;
+        Serial.println("BLE Client disconnected. Restarting advertising.");
+        BLEDevice::startAdvertising();
+    }
+};
+
+// Calculate checksum for LK8EX1 protocol
+uint8_t calculateChecksum(const char* data) {
+    uint8_t checksum = 0;
+    if (data[0] != '$') return 0;
+    for (int i = 1; i < (int)strlen(data); i++) {
+        if (data[i] == '*') break;
+        checksum ^= data[i];
+    }
+    return checksum;
+}
+
+// Read VARIO/CALIB commands via Serial
+void readSerialCommands() {
+    if (Serial.available()) {
+        String command = "";
+        while (Serial.available()) {
+            char incomingChar = Serial.read();
+            if (incomingChar != '\n' && incomingChar != '\r') command += incomingChar;
+        }
+        command.toUpperCase();
+        delay(5);
+
+        if (command.equals("VARIO")) {
+            mode = 1; // Switch to simulation mode
+            currentVarioSimu = 0.0;
+            targetVario = 2.0;
+            cycleStep = 0;
+            isWaiting = false;
+            // Force reference altitude for simulation
+            altitude = ALT_CALIB_SIMU;
+            Serial.println("--- MODE: VARIO TEST (Simulated) ---");
+        } else if (command.equals("CALIB")) {
+            mode = 0; // Return to real baro mode
+            currentVarioSimu = 0.0;
+            // Altitude and vario are now managed by MS5611
+            Serial.println("--- MODE: REAL BARO (MS5611) ---");
+        }
+    }
+}
+
+// ***************************************************************
+// SIMULATION LOGIC
+// ***************************************************************
+
+void updateSimulatedVario(unsigned long currentMillis) {
+    if (isWaiting) {
+        if (currentMillis - waitStartMillis >= 5000) {
+            isWaiting = false;
+            cycleStep = (cycleStep + 1) % 8;
+            float targets[] = {2.0, 4.0, 2.0, 0.0, -2.0, -4.0, -2.0, 0.0};
+            targetVario = targets[cycleStep];
+        }
+    } else {
+        if (abs(currentVarioSimu - targetVario) < (SIMU_STEP + 0.01)) {
+            currentVarioSimu = targetVario;
+            isWaiting = true;
+            waitStartMillis = currentMillis;
+        } else {
+            if (currentVarioSimu < targetVario) currentVarioSimu += SIMU_STEP;
+            else currentVarioSimu -= SIMU_STEP;
+        }
+    }
+
+    // Update simulated altitude
+    altitude += (currentVarioSimu * (intervalBLE / 1000.0));
+    if (altitude < 0) altitude = 0;
+}
+
+// ***************************************************************
+// SETUP (with BLE initialization)
+// ***************************************************************
+
+void setup() {
+    // Debug Serial
+    Serial.begin(115200);
+    // Communication Serial with ESP32-C6
+    SerialPort.begin(250000, SERIAL_8N1, 20, 21); // RX=20, TX=21
+
+    // Button Init
+    pinMode(BUTTON_PLUS, INPUT_PULLUP);
+    pinMode(BUTTON_MINUS, INPUT_PULLUP);
+
+    // Start sound
+    analogWrite(BUZZER_PIN, volume);
+
+    // MS5611 Init
+    Wire.begin();
+    if (!MS5611.begin()) {
+        Serial.println("Error connecting to MS5611!");
+        while (1);
+    }
+    Serial.println("MS5611 Sensor initialized.");
+
+    // Initial Calibration
+    MS5611.setOversampling(OSR_ULTRA_HIGH);
+    MS5611.read();
+    pressure = MS5611.getPressure();
+    altitude = pressureToAltitude(pressure);
+    prevAltitude = altitude;
+
+    // --- BLE INITIALIZATION ---
+    Serial.println("Initializing BLE...");
+    BLEDevice::init("XCTracerSim");
+
+    pServer = BLEDevice::createServer();
+    pServer->setCallbacks(new MyServerCallbacks());
+
+    BLEService *pService = pServer->createService(SERVICE_UUID);
+    pCharacteristic = pService->createCharacteristic(
+                                     CHARACTERISTIC_UUID,
+                                     BLECharacteristic::PROPERTY_READ |
+                                     BLECharacteristic::PROPERTY_NOTIFY
+                                   );
+    pCharacteristic->addDescriptor(new BLE2902());
+    pService->start();
+
+    BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
+    pAdvertising->addServiceUUID(SERVICE_UUID);
+    pAdvertising->setScanResponse(true);
+    pAdvertising->setMinPreferred(0x06);
+    BLEDevice::startAdvertising();
+    Serial.println("BLE in 'Advertising' mode.");
+    // --- END BLE INIT ---
+
+    // Start Melody
+    playStartupMelody();
+}
+
+void loop() {
+
+    readSerialCommands(); // Check for VARIO/CALIB commands
+    unsigned long currentMillis = millis();
+
+    float currentBaroVario = 0.0; // Vario value used for Buzzer and JSON
+
+    // --- BLOCK 1: REAL BARO MEASUREMENT (Priority) OR SIMULATION ---
+    if (currentMillis - prevMillis >= interval) { // 20ms interval
+        prevMillis = currentMillis;
+
+        if (mode == 0) {
+            // *** REAL BARO MODE ***
+            MS5611.read();
+            float pressure_new = MS5611.getPressure();
+            pressure = ((pressure*10)+pressure_new)/11;
+            altitude = pressureToAltitude(pressure);
+
+            if (altitude > maxAltitude) {
+                maxAltitude = altitude;
+            }
+
+            climbRate = (altitude - prevAltitude) / (interval / 1000.0);
+            prevAltitude = altitude;
+
+            // Existing Filtering Logic
+            float currentAlpha = ALPHA_SMOOTH;
+            if (abs(climbRate) < NEUTRAL_DECAY_THRESHOLD) {
+                currentAlpha = ALPHA_QUICK_DECAY;
+            }
+            filteredClimbRate = (currentAlpha * climbRate) + ((1 - currentAlpha) * filteredClimbRate);
+            if (abs(filteredClimbRate) < ZERO_CLAMP_THRESHOLD) {
+                filteredClimbRate = 0.0;
+            }
+            currentBaroVario = filteredClimbRate;
+
+        } else {
+            // *** SIMULATED VARIO TEST MODE ***
+            // Simulation logic is in the BLE block for timing
+            // Use last simulation value for JSON/Buzzer
+            currentBaroVario = currentVarioSimu;
+        }
+    }
+
+    // --- BLOCK 2: BUZZER MANAGEMENT (Only if Real Mode AND BLE Disconnected) ---
+    if (mode == 0 && !deviceConnected) {
+        handlePulsedBuzzer(currentBaroVario);
+    } else {
+        // Mute buzzer if in Simu Mode or BLE connected
+        analogWrite(BUZZER_PIN, 0);
+        buzzerState = false;
+    }
+
+    // --- BLOCK 3: SERIAL SEND (JSON) EVERY 20ms ---
+    if (currentMillis - prevRSMillis >= intervalSend) {
+        prevRSMillis = currentMillis;
+
+        // If SIMU mode, send simulated values
+        float jsonVario = (mode == 1) ? currentVarioSimu : filteredClimbRate;
+
+        String data = "{\"pressure\":" + String(pressure) +
+                      ",\"climbRate\":" + String(jsonVario) +
+                      ",\"volSel\":" + String(volSel) + "}";
+        SerialPort.println(data);
+        Serial.println(data);
+    }
+
+    // --- BLOCK 4: BLE SEND (LK8EX1) EVERY 100ms ---
+    if (deviceConnected && currentMillis - prevBLEMillis >= intervalBLE) {
+        prevBLEMillis = currentMillis;
+
+        float varioToSend;
+        float altitudeToSend;
+
+        if (mode == 1) {
+            // 4a. Vario Test Mode (Updates currentVarioSimu and altitude variables)
+            updateSimulatedVario(currentMillis);
+            varioToSend = currentVarioSimu;
+            altitudeToSend = altitude;
+        } else {
+            // 4b. Real Baro Mode (Uses MS5611 values)
+            varioToSend = filteredClimbRate;
+            altitudeToSend = altitude;
+        }
+
+        // Build LK8EX1 Frame
+        // Note: Assuming altitudeToPressurePa is defined
+        float pressurePa = altitudeToPressurePa(altitudeToSend);
+        int varioCmS = (int)(varioToSend * 100);
+
+        char frameBuffer[100];
+        // Format: $LK8EX1,Pressure(Pa),Altitude(m),Vario(cm/s),Temp,Batt,*Checksum
+        sprintf(frameBuffer, "$LK8EX1,%.0f,%.0f,%d,20,999,*",
+                             pressurePa,
+                             altitudeToSend,
+                             varioCmS);
+
+        uint8_t checksum = calculateChecksum(frameBuffer);
+
+        char finalFrame[105];
+        sprintf(finalFrame, "%s%02X\r\n", frameBuffer, checksum);
+
+        pCharacteristic->setValue(finalFrame);
+        pCharacteristic->notify();
+
+        Serial.printf("BLE: Vario: %.2f m/s | Alt: %.0f m\n", varioToSend, altitudeToSend);
+    }
+
+    handleButtons();
+}
+
+// ***************************************************************
+// UTILITY FUNCTIONS
+// ***************************************************************
+
+// Convert pressure (hPa) to altitude (m)
+float pressureToAltitude(float pressure) {
+    // 1 hPa = 100 Pa. Formula uses seaLevelPressure in hPa.
+    return 44330.0 * (1.0 - pow(pressure / seaLevelPressure, 0.1903));
+}
+
+// Utility for BLE frame (Standard implementation)
+float altitudeToPressurePa(float altitude) {
+    // Sea Level Pressure (seaLevelPressure) is in hPa. Convert to Pa.
+    float P0_Pa = seaLevelPressure * 100.0;
+    // Inverse Barometric Formula (ISA)
+    return P0_Pa * pow(1.0 - (altitude / 44330.0), (1.0 / 0.1903));
+}
+
+// Handle pulsed buzzer logic (BIP)
+void handlePulsedBuzzer(float climbRateValue) {
+    unsigned long currentMillis = millis();
+
+    // --- Climbing Phase (Lift) ---
+    if (climbRateValue > climbThreshold) {
+
+        if (buzzerState) {
+            if (currentMillis - dernierTemps >= bipDuration) {
+                analogWrite(BUZZER_PIN, 0);
+                buzzerState = false;
+                dernierTemps = currentMillis;
+            }
+        } else {
+            int maxInterval = 800;
+            int minInterval = 100;
+            float maxClimb = 5.0;
+            bipInterval = map(constrain(climbRateValue * 100, (int)(climbThreshold * 100), (int)(maxClimb * 100)),
+                              (int)(climbThreshold * 100), (int)(maxClimb * 100),
+                              maxInterval, minInterval);
+
+            if (currentMillis - dernierTemps >= (bipInterval - bipDuration)) {
+                int frequency = map(climbRateValue * 100, (int)(climbThreshold * 100), (int)(maxClimb * 100), 800, 1800);
+                frequency = constrain(frequency, 800, 1800);
+
+                analogWriteFrequency(BUZZER_PIN, frequency);
+                analogWrite(BUZZER_PIN, volume);
+
+                buzzerState = true;
+                dernierTemps = currentMillis;
+            }
+        }
+
+    // --- Sinking Phase (Negative Vario) ---
+    } else if (climbRateValue < sinkThreshold) {
+        // Slow and fixed pulsing logic for sink
+        if (buzzerState) {
+            if (currentMillis - dernierTemps >= sinkBipDuration) {
+                analogWrite(BUZZER_PIN, 0);
+                buzzerState = false;
+                dernierTemps = currentMillis;
+            }
+        } else {
+            if (currentMillis - dernierTemps >= (sinkBipInterval - sinkBipDuration)) {
+                analogWriteFrequency(BUZZER_PIN, 400); // Fixed low frequency
+                analogWrite(BUZZER_PIN, volume);
+
+                buzzerState = true;
+                dernierTemps = currentMillis;
+            }
+        }
+
+    // --- Dead Zone (Silence) ---
+    } else {
+        analogWrite(BUZZER_PIN, 0);
+        buzzerState = false;
+    }
+}
+
+
+// Handle volume buttons
+void handleButtons() {
+    if (digitalRead(BUTTON_PLUS) == LOW) {
+        volSel += 1;
+        volSel = constrain(volSel, 0, 7);
+        volume = volumeArray[volSel];
+
+        analogWriteFrequency(BUZZER_PIN,1000);
+        analogWrite(BUZZER_PIN, volume);
+        delay(500);
+        analogWrite(BUZZER_PIN, 0);
+    }
+    if (digitalRead(BUTTON_MINUS) == LOW) {
+        volSel -= 1;
+        volSel = constrain(volSel, 0, 7);
+        volume = volumeArray[volSel];
+
+        analogWriteFrequency(BUZZER_PIN,1000);
+        analogWrite(BUZZER_PIN, volume);
+        delay(500);
+        analogWrite(BUZZER_PIN, 0);
+    }
+}
+
+// Play startup melody (Mario)
+void playStartupMelody() {
+    int melody[] = {
+      NOTE_E6, NOTE_E6, NOTE_E6, NOTE_C6, NOTE_E6, NOTE_G6, NOTE_G5
+    };
+    int noteDurations[] = {
+      NOTE_SHORT, NOTE_SHORT, NOTE_SHORT, NOTE_SHORT, NOTE_MED, NOTE_MED, NOTE_MED
+    };
+    int notes = sizeof(melody) / sizeof(melody[0]);
+
+    unsigned long startMelodyTime = millis();
+    unsigned long lastJsonTime = startMelodyTime;
+
+    for (int i = 0; i < notes; i++) {
+        int frequency = melody[i];
+        int duration = noteDurations[i];
+
+        if (frequency > 0) {
+            analogWriteFrequency(BUZZER_PIN, frequency);
+            analogWrite(BUZZER_PIN, MELODY_VOLUME);
+        } else {
+            analogWrite(BUZZER_PIN, 0);
+        }
+
+        unsigned long startNoteTime = millis();
+        while (millis() - startNoteTime < duration) {
+              // Send null JSON frame every 20 ms to keep connection alive
+            if (millis() - lastJsonTime >= JSON_SEND_INTERVAL) {
+                String data = "{\"pressure\":0.0,\"climbRate\":0.0,\"volSel\":0}";
+                SerialPort.println(data);
+                Serial.println(data);
+                lastJsonTime = millis();
+            }
+            delay(1);
+        }
+
+        analogWrite(BUZZER_PIN, 0);
+        delay(5);
+    }
+
+    // Wait until total startup duration is reached (4 seconds)
+    while (millis() - startMelodyTime < STARTUP_DURATION) {
+        if (millis() - lastJsonTime >= JSON_SEND_INTERVAL) {
+            String data = "{\"pressure\":0.0,\"climbRate\":0.0,\"volSel\":0}";
+            SerialPort.println(data);
+            Serial.println(data);
+            lastJsonTime = millis();
+        }
+        delay(1);
+    }
+
+    analogWrite(BUZZER_PIN, 0);
+}
