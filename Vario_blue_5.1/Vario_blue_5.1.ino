@@ -56,18 +56,21 @@ MS5611 MS5611(0x77);
 HardwareSerial SerialPort(0); // UART0 default
 
 // Altitude and Time Storage
-float altitude = 0.0; // Real altitude from MS5611
-float prevAltitude = 0.0;
+float altitude = 0.0; // Altitude from the filter
 float maxAltitude = 0.0;
-float climbRate = 0.0;
-float filteredClimbRate = 0.0; // Exponentially filtered climb rate
+float climbRate = 0.0; // Climb rate from the filter
+float filteredClimbRate = 0.0; // Same, 0 in the dead zone
 
-// DYNAMIC SMOOTHING COEFFICIENTS
-const float ALPHA_SMOOTH = 0.005;
-const float ALPHA_QUICK_DECAY = 0.8;
-const float NEUTRAL_DECAY_THRESHOLD = 0.1;
+// CLIMB RATE FILTER
+// Kalman filter: estimates the altitude and the climb rate together from the raw altitude
+const float ACCEL_NOISE = 0.7;    // m/s2. Higher = quicker but more nervous, lower = smoother but later
+const float ALTITUDE_NOISE = 0.1; // m. Noise of the MS5611 at OSR_ULTRA_HIGH (0.012 mbar)
+float covAltAlt = 0.01;           // Covariances of the estimate
+float covAltClimb = 0.0;
+float covClimbClimb = 1.0;
+unsigned long prevMeasureMicros = 0;
 
-// Zero Clamping Threshold (Digital Dead Zone)
+// Zero Clamping Threshold (Digital Dead Zone), on the value given out only
 const float ZERO_CLAMP_THRESHOLD = 0.05; // 0.05 m/s
 
 float seaLevelPressure = 1013.0; // Default setting (hPa)
@@ -189,6 +192,8 @@ void readSerialCommands() {
             mode = 0; // Return to real baro mode
             currentVarioSimu = 0.0;
             // Altitude and vario are now managed by MS5611
+            MS5611.read();
+            resetClimbFilter(pressureToAltitude(MS5611.getPressure()));
             Serial.println("--- MODE: REAL BARO (MS5611) ---");
         }
     }
@@ -251,8 +256,7 @@ void setup() {
     MS5611.setOversampling(OSR_ULTRA_HIGH);
     MS5611.read();
     pressure = MS5611.getPressure();
-    altitude = pressureToAltitude(pressure);
-    prevAltitude = altitude;
+    resetClimbFilter(pressureToAltitude(pressure));
 
     // --- BLE INITIALIZATION ---
     Serial.println("Initializing BLE...");
@@ -300,26 +304,20 @@ void loop() {
 
         if (mode == 0) {
             // *** REAL BARO MODE ***
-            MS5611.read();
-            float pressure_new = MS5611.getPressure();
-            pressure = ((pressure*10)+pressure_new)/11;
-            altitude = pressureToAltitude(pressure);
+            if (MS5611.read() == MS5611_READ_OK) {
+                float pressure_new = MS5611.getPressure();
+                pressure = ((pressure*10)+pressure_new)/11; // Smoothed, for the display unit
 
-            if (altitude > maxAltitude) {
-                maxAltitude = altitude;
-            }
+                // The time really elapsed: a measurement takes about as long as the interval
+                unsigned long nowMicros = micros();
+                updateClimbFilter(pressureToAltitude(pressure_new), (nowMicros - prevMeasureMicros) / 1000000.0f);
+                prevMeasureMicros = nowMicros;
 
-            climbRate = (altitude - prevAltitude) / (interval / 1000.0);
-            prevAltitude = altitude;
+                if (altitude > maxAltitude) {
+                    maxAltitude = altitude;
+                }
 
-            // Existing Filtering Logic
-            float currentAlpha = ALPHA_SMOOTH;
-            if (abs(climbRate) < NEUTRAL_DECAY_THRESHOLD) {
-                currentAlpha = ALPHA_QUICK_DECAY;
-            }
-            filteredClimbRate = (currentAlpha * climbRate) + ((1 - currentAlpha) * filteredClimbRate);
-            if (abs(filteredClimbRate) < ZERO_CLAMP_THRESHOLD) {
-                filteredClimbRate = 0.0;
+                filteredClimbRate = (abs(climbRate) < ZERO_CLAMP_THRESHOLD) ? 0.0 : climbRate;
             }
         }
         // Simulation logic is in the BLE block for timing
@@ -407,6 +405,37 @@ void loop() {
 // ***************************************************************
 // UTILITY FUNCTIONS
 // ***************************************************************
+
+// Start the filter again from an altitude, at rest
+void resetClimbFilter(float startAltitude) {
+    altitude = startAltitude;
+    climbRate = 0.0;
+    covAltAlt = ALTITUDE_NOISE * ALTITUDE_NOISE;
+    covAltClimb = 0.0;
+    covClimbClimb = 1.0;
+    prevMeasureMicros = micros();
+}
+
+// One step of the Kalman filter, dt seconds after the last one: updates altitude and climbRate
+void updateClimbFilter(float measuredAltitude, float dt) {
+    // Prediction: the altitude follows the climb rate, which changes by the acceleration
+    const float q = ACCEL_NOISE * ACCEL_NOISE;
+    altitude += climbRate * dt;
+    covAltAlt += dt * (2 * covAltClimb + dt * covClimbClimb) + q * dt * dt * dt * dt / 4;
+    covAltClimb += dt * covClimbClimb + q * dt * dt * dt / 2;
+    covClimbClimb += q * dt * dt;
+
+    // Correction by the measurement
+    float innovation = measuredAltitude - altitude;
+    float innovationCov = covAltAlt + ALTITUDE_NOISE * ALTITUDE_NOISE;
+    float gainAltitude = covAltAlt / innovationCov;
+    float gainClimb = covAltClimb / innovationCov;
+    altitude += gainAltitude * innovation;
+    climbRate += gainClimb * innovation;
+    covClimbClimb -= gainClimb * covAltClimb;
+    covAltClimb -= gainAltitude * covAltClimb;
+    covAltAlt -= gainAltitude * covAltAlt;
+}
 
 // Convert pressure (hPa) to altitude (m)
 float pressureToAltitude(float pressure) {
