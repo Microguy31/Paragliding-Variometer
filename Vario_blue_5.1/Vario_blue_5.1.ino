@@ -21,6 +21,7 @@ const char* FIRMWARE_VERSION = "VarioSim 5.1 (Baro+BLE+Watch)";
 BLEServer* pServer = NULL;
 BLECharacteristic* pCharacteristic = NULL;
 bool deviceConnected = false;
+int connectedPhones = 0;
 
 // Variables for Simulated Vario Test Mode
 float currentVarioSimu = 0.0;
@@ -38,6 +39,7 @@ const unsigned long intervalBLE = 100; // BLE sending rate: 10 Hz
 // Nothing to pair, nothing to reconnect in flight, and a phone (XCTrack) can stay connected.
 unsigned long prevWatchMillis = 0;
 const unsigned long intervalWatch = 40; // New value for the watch: 25 Hz
+const unsigned long SENSOR_TIMEOUT = 700000; // us without a measurement before the sensor is lost
 
 // --- EXISTING CODE DECLARATIONS ---
 
@@ -118,6 +120,7 @@ int mode = 0;
 
 class MyServerCallbacks : public BLEServerCallbacks {
     void onConnect(BLEServer* pServer) {
+        connectedPhones++;
         deviceConnected = true;
         // Mute buzzer immediately when an app connects
         analogWrite(BUZZER_PIN, 0);
@@ -127,7 +130,9 @@ class MyServerCallbacks : public BLEServerCallbacks {
     }
 
     void onDisconnect(BLEServer* pServer) {
-        deviceConnected = false;
+        // The vario still advertises when a phone is connected, so there can be two
+        if (connectedPhones > 0) connectedPhones--;
+        deviceConnected = (connectedPhones > 0);
         Serial.println("BLE Client disconnected. Restarting advertising.");
         BLEDevice::startAdvertising();
     }
@@ -308,16 +313,25 @@ void loop() {
                 float pressure_new = MS5611.getPressure();
                 pressure = ((pressure*10)+pressure_new)/11; // Smoothed, for the display unit
 
-                // The time really elapsed: a measurement takes about as long as the interval
-                unsigned long nowMicros = micros();
-                updateClimbFilter(pressureToAltitude(pressure_new), (nowMicros - prevMeasureMicros) / 1000000.0f);
-                prevMeasureMicros = nowMicros;
+                if (sensorLost()) {
+                    // After the melody, or a sensor that is back: start again from here
+                    resetClimbFilter(pressureToAltitude(pressure_new));
+                } else {
+                    // The time really elapsed: a measurement takes about as long as the interval
+                    unsigned long nowMicros = micros();
+                    updateClimbFilter(pressureToAltitude(pressure_new), (nowMicros - prevMeasureMicros) / 1000000.0f);
+                    prevMeasureMicros = nowMicros;
+                }
 
                 if (altitude > maxAltitude) {
                     maxAltitude = altitude;
                 }
 
                 filteredClimbRate = (abs(climbRate) < ZERO_CLAMP_THRESHOLD) ? 0.0 : climbRate;
+            } else if (sensorLost()) {
+                // No sound rather than the one of an old measurement
+                climbRate = 0.0;
+                filteredClimbRate = 0.0;
             }
         }
         // Simulation logic is in the BLE block for timing
@@ -396,7 +410,10 @@ void loop() {
     // --- BLOCK 5: BROADCAST FOR THE WATCH EVERY 40ms ---
     if (currentMillis - prevWatchMillis >= intervalWatch) {
         prevWatchMillis = currentMillis;
-        updateWatchBroadcast((mode == 1) ? currentVarioSimu : filteredClimbRate, altitude);
+        // Nothing new without the sensor: the watch then says that the vario is lost
+        if (mode == 1 || !sensorLost()) {
+            updateWatchBroadcast((mode == 1) ? currentVarioSimu : filteredClimbRate, altitude);
+        }
     }
 
     handleButtons();
@@ -405,6 +422,11 @@ void loop() {
 // ***************************************************************
 // UTILITY FUNCTIONS
 // ***************************************************************
+
+// No measurement for a while
+bool sensorLost() {
+    return micros() - prevMeasureMicros > SENSOR_TIMEOUT;
+}
 
 // Start the filter again from an altitude, at rest
 void resetClimbFilter(float startAltitude) {
@@ -566,6 +588,7 @@ void playStartupMelody() {
                 String data = "{\"pressure\":0.0,\"climbRate\":0.0,\"volSel\":0}";
                 SerialPort.println(data);
                 Serial.println(data);
+                updateWatchBroadcast(0.0, altitude); // Same for the watch
                 lastJsonTime = millis();
             }
             delay(1);
@@ -581,6 +604,7 @@ void playStartupMelody() {
             String data = "{\"pressure\":0.0,\"climbRate\":0.0,\"volSel\":0}";
             SerialPort.println(data);
             Serial.println(data);
+            updateWatchBroadcast(0.0, altitude);
             lastJsonTime = millis();
         }
         delay(1);
