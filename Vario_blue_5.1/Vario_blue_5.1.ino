@@ -14,7 +14,8 @@
 // --- BLE Constants for XCTrack (LK8EX1) ---
 #define SERVICE_UUID "0000ffe0-0000-1000-8000-00805f9b34fb"
 #define CHARACTERISTIC_UUID "0000ffe1-0000-1000-8000-00805f9b34fb"
-const char* FIRMWARE_VERSION = "VarioSim 5.0 (Baro+BLE)";
+#define BLE_NAME "XCTracerSim"
+const char* FIRMWARE_VERSION = "VarioSim 5.1 (Baro+BLE+Watch)";
 
 // --- BLE Variables ---
 BLEServer* pServer = NULL;
@@ -31,6 +32,12 @@ const float SIMU_STEP = 0.05;
 const float ALT_CALIB_SIMU = 1000.0;
 unsigned long prevBLEMillis = 0;
 const unsigned long intervalBLE = 100; // BLE sending rate: 10 Hz
+
+// --- Broadcast for the watch (Pebble Time 2) ---
+// The climb rate travels in the advertising itself: the watch only listens, it never connects.
+// Nothing to pair, nothing to reconnect in flight, and a phone (XCTrack) can stay connected.
+unsigned long prevWatchMillis = 0;
+const unsigned long intervalWatch = 40; // New value for the watch: 25 Hz
 
 // --- EXISTING CODE DECLARATIONS ---
 
@@ -112,6 +119,8 @@ class MyServerCallbacks : public BLEServerCallbacks {
         // Mute buzzer immediately when an app connects
         analogWrite(BUZZER_PIN, 0);
         Serial.println("BLE Client connected. Buzzer muted.");
+        // A connection ends the advertising: start it again, the watch listens to it
+        BLEDevice::startAdvertising();
     }
 
     void onDisconnect(BLEServer* pServer) {
@@ -130,6 +139,30 @@ uint8_t calculateChecksum(const char* data) {
         checksum ^= data[i];
     }
     return checksum;
+}
+
+// Put the current climb rate and altitude in the advertising, for the watch.
+// Service data of the UUID 0xFFE0, little endian:
+//   u8 'V' | u8 version (1) << 4 + flags (1 = simulation) | u8 sequence | i16 climb rate (cm/s)
+//   i32 altitude (cm) | u8 battery (%, 255 = unknown)
+void updateWatchBroadcast(float climb, float altitudeM) {
+    static uint8_t sequence = 0;
+    int16_t climbCmS = (int16_t)lroundf(constrain(climb, -99.0f, 99.0f) * 100.0f);
+    int32_t altitudeCm = lroundf(altitudeM * 100.0f);
+    uint8_t adv[] = {
+        2, 0x01, 0x06,         // Flags: general discoverable, BLE only
+        3, 0x03, 0xE0, 0xFF,   // Service UUID 0xFFE0, the one flight apps look for
+        13, 0x16, 0xE0, 0xFF,  // Service data of 0xFFE0
+        'V', (uint8_t)((1 << 4) | (mode == 1 ? 1 : 0)), sequence++,
+        (uint8_t)climbCmS, (uint8_t)(climbCmS >> 8),
+        (uint8_t)altitudeCm, (uint8_t)(altitudeCm >> 8),
+        (uint8_t)(altitudeCm >> 16), (uint8_t)(altitudeCm >> 24),
+        255
+    };
+
+    BLEAdvertisementData data;
+    data.addData((char*)adv, sizeof(adv));
+    BLEDevice::getAdvertising()->setAdvertisementData(data);
 }
 
 // Read VARIO/CALIB commands via Serial
@@ -223,7 +256,7 @@ void setup() {
 
     // --- BLE INITIALIZATION ---
     Serial.println("Initializing BLE...");
-    BLEDevice::init("XCTracerSim");
+    BLEDevice::init(BLE_NAME);
 
     pServer = BLEDevice::createServer();
     pServer->setCallbacks(new MyServerCallbacks());
@@ -241,6 +274,13 @@ void setup() {
     pAdvertising->addServiceUUID(SERVICE_UUID);
     pAdvertising->setScanResponse(true);
     pAdvertising->setMinPreferred(0x06);
+    pAdvertising->setMinInterval(32); // 20 ms (unit: 0.625 ms), so that the watch hears each value
+    pAdvertising->setMaxInterval(48); // 30 ms
+    updateWatchBroadcast(0.0, altitude);
+    // The library no longer adds the name once the advertising is ours: put it back for the phone
+    BLEAdvertisementData scanResponse;
+    scanResponse.setName(BLE_NAME);
+    pAdvertising->setScanResponseData(scanResponse);
     BLEDevice::startAdvertising();
     Serial.println("BLE in 'Advertising' mode.");
     // --- END BLE INIT ---
@@ -317,15 +357,21 @@ void loop() {
     }
 
     // --- BLOCK 4: BLE SEND (LK8EX1) EVERY 100ms ---
-    if (deviceConnected && currentMillis - prevBLEMillis >= intervalBLE) {
+    bool sendBLE = false;
+    if (currentMillis - prevBLEMillis >= intervalBLE) {
         prevBLEMillis = currentMillis;
+        sendBLE = deviceConnected;
 
+        // The simulation also runs without a phone, to try the watch on the ground
+        if (mode == 1) updateSimulatedVario(currentMillis);
+    }
+
+    if (sendBLE) {
         float varioToSend;
         float altitudeToSend;
 
         if (mode == 1) {
-            // 4a. Vario Test Mode (Updates currentVarioSimu and altitude variables)
-            updateSimulatedVario(currentMillis);
+            // 4a. Vario Test Mode
             varioToSend = currentVarioSimu;
             altitudeToSend = altitude;
         } else {
@@ -355,6 +401,12 @@ void loop() {
         pCharacteristic->notify();
 
         Serial.printf("BLE: Vario: %.2f m/s | Alt: %.0f m\n", varioToSend, altitudeToSend);
+    }
+
+    // --- BLOCK 5: BROADCAST FOR THE WATCH EVERY 40ms ---
+    if (currentMillis - prevWatchMillis >= intervalWatch) {
+        prevWatchMillis = currentMillis;
+        updateWatchBroadcast((mode == 1) ? currentVarioSimu : filteredClimbRate, altitude);
     }
 
     handleButtons();
