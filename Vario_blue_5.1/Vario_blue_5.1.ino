@@ -294,8 +294,6 @@ void loop() {
     readSerialCommands(); // Check for VARIO/CALIB commands
     unsigned long currentMillis = millis();
 
-    float currentBaroVario = 0.0; // Vario value used for Buzzer and JSON
-
     // --- BLOCK 1: REAL BARO MEASUREMENT (Priority) OR SIMULATION ---
     if (currentMillis - prevMillis >= interval) { // 20ms interval
         prevMillis = currentMillis;
@@ -323,19 +321,13 @@ void loop() {
             if (abs(filteredClimbRate) < ZERO_CLAMP_THRESHOLD) {
                 filteredClimbRate = 0.0;
             }
-            currentBaroVario = filteredClimbRate;
-
-        } else {
-            // *** SIMULATED VARIO TEST MODE ***
-            // Simulation logic is in the BLE block for timing
-            // Use last simulation value for JSON/Buzzer
-            currentBaroVario = currentVarioSimu;
         }
+        // Simulation logic is in the BLE block for timing
     }
 
     // --- BLOCK 2: BUZZER MANAGEMENT (Only if Real Mode AND BLE Disconnected) ---
     if (mode == 0 && !deviceConnected) {
-        handlePulsedBuzzer(currentBaroVario);
+        handlePulsedBuzzer(filteredClimbRate);
     } else {
         // Mute buzzer if in Simu Mode or BLE connected
         analogWrite(BUZZER_PIN, 0);
