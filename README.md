@@ -18,6 +18,7 @@ The system consists of two main components communicating via UART:
 * **Acoustic Vario:** Pulsed piezo buzzer control based on filtered climb rate.
 * **BLE Output:** Transmits flight data in **LK8EX1 protocol** (compatible with XCTrack,TheFlightVario, etc.).
 * **UART Output:** Real-time data transmission (pressure, climb rate) to the Display Unit via JSON.
+* **Watch Broadcast (5.1):** Climb rate and altitude broadcast 25 times per second in the BLE advertising, for a watch that only listens (see [below](#-ble-broadcast-51)).
 
 ### Display Unit (ESP32-C6 Waveshare with 1.47" screen)
 <p align="center">
@@ -35,6 +36,7 @@ The system consists of two main components communicating via UART:
 | File / Folder | Description | Microcontroller |
 | :--- | :--- | :--- |
 | `Vario_blue_5.0.ino` | **Vario Core Code:** Sensor reading, acoustic vario logic, and BLE/UART transmission. | ESP32-C3 Super mini |
+| `Vario_blue_5.1.ino` | Same, with a Kalman filter for the climb rate and the broadcast for a watch. | ESP32-C3 Super mini |
 | `vario_screen_UART_waveshare_LGFX.ino` | **Display Unit Code:** UART reception, JSON parsing, UI rendering (LGFX), and flight logic. | ESP32-C6 |
 | `LGFX_Config.hpp` | Custom hardware configuration for the LovyanGFX library, defining SPI and display pins on the ESP32-C6. | ESP32-C6 |
 
@@ -94,6 +96,22 @@ The Vario Core sends data every 20ms (50Hz) in the following structure:
 ```json
 {"pressure":1013.25,"climbRate":1.2,"volSel":3}
 ```
+
+## 📡 BLE Broadcast (5.1)
+
+The climb rate travels in the BLE advertising itself, so a watch follows the vario without connecting to it: nothing to pair, nothing to reconnect in flight, and XCTrack can stay connected at the same time. It is the service data (AD type `0x16`) of the 16-bit UUID `0xFFE0`, little endian:
+
+| Offset | Type | Value |
+| :--- | :--- | :--- |
+| 0 | u8 | `0x56` (`V`) |
+| 1 | u8 | Version (`1`) in the high nibble, flags in the low one (bit 0: simulated climb rate) |
+| 2 | u8 | Sequence number, one more at each value |
+| 3 | i16 | Climb rate (cm/s) |
+| 5 | i32 | Altitude in the standard atmosphere (cm) |
+| 9 | u8 | Battery (%), `255` if unknown |
+
+To try it on the ground, send `VARIO` on the USB serial port: the climb rate then goes up and down between -4 and +4 m/s. `CALIB` returns to the sensor.
+
 ## 💡 Key Implementation Details
 
 ### 1. Vario Core (Transmitter - `Vario_blue_5.0.ino`)
